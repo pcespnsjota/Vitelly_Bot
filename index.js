@@ -7,7 +7,6 @@ const {
   StringSelectMenuBuilder, ModalBuilder, TextInputBuilder,
   TextInputStyle, EmbedBuilder, AttachmentBuilder
 } = require("discord.js");
-const Database = require("better-sqlite3");
 const transcripts = require("discord-html-transcripts");
 
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -18,34 +17,50 @@ if (!TOKEN || !CLIENT_ID) {
   process.exit(1);
 }
 
-const db = new Database("bot.sqlite");
-db.pragma("journal_mode = WAL");
-db.exec(`
-CREATE TABLE IF NOT EXISTS settings (
-  guild_id TEXT PRIMARY KEY,
-  panel_channel_id TEXT,
-  log_channel_id TEXT,
-  support_role_id TEXT,
-  panel_title TEXT DEFAULT 'Central de Atendimento',
-  panel_description TEXT DEFAULT 'Selecione uma categoria abaixo para abrir um atendimento.',
-  panel_button_label TEXT DEFAULT 'Abrir atendimento'
-);
-CREATE TABLE IF NOT EXISTS categories (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  guild_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  description TEXT NOT NULL,
-  emoji TEXT DEFAULT '🎫'
-);
-CREATE TABLE IF NOT EXISTS tickets (
-  channel_id TEXT PRIMARY KEY,
-  guild_id TEXT NOT NULL,
-  owner_id TEXT NOT NULL,
-  category_id INTEGER,
-  claimed_by TEXT,
-  closed INTEGER DEFAULT 0
-);
-`);
+const fs = require("node:fs");
+const path = require("node:path");
+const DB_FILE = path.join(__dirname, "bot-data.json");
+const emptyData = () => ({ settings: {}, categories: [], tickets: [], nextCategoryId: 1 });
+let data;
+try {
+  data = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, "utf8")) : emptyData();
+} catch (error) {
+  console.error("Não foi possível ler bot-data.json. Verifique se o arquivo contém JSON válido.", error);
+  data = emptyData();
+}
+function saveData() {
+  const temp = DB_FILE + ".tmp";
+  fs.writeFileSync(temp, JSON.stringify(data, null, 2));
+  fs.renameSync(temp, DB_FILE);
+}
+function getSettings(guildId) {
+  return data.settings[guildId] || null;
+}
+function getCategories(guildId) {
+  return data.categories.filter(c => c.guild_id === guildId).sort((a,b) => a.id-b.id);
+}
+function getTicket(channelId, guildId) {
+  return data.tickets.find(t => t.channel_id === channelId && (!guildId || t.guild_id === guildId)) || null;
+}
+function addCategory(guildId, name, description, emoji) {
+  const id = data.nextCategoryId++;
+  data.categories.push({ id, guild_id: guildId, name, description, emoji });
+  saveData();
+  return id;
+}
+function updateCategory(id, guildId, values) {
+  const item = data.categories.find(c => c.id === id && c.guild_id === guildId);
+  if (!item) return false;
+  Object.assign(item, values);
+  saveData();
+  return true;
+}
+function removeCategory(id, guildId) {
+  const before = data.categories.length;
+  data.categories = data.categories.filter(c => !(c.id === id && c.guild_id === guildId));
+  saveData();
+  return before !== data.categories.length;
+}
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
@@ -101,9 +116,6 @@ const commands = [
     .addAttachmentOption(o => o.setName("imagem10").setDescription("Imagem anexada 10").setRequired(false))
 ];
 
-function getSettings(guildId) {
-  return db.prepare("SELECT * FROM settings WHERE guild_id = ?").get(guildId);
-}
 function isAdmin(interaction) {
   return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
 }
@@ -154,10 +166,17 @@ client.on("interactionCreate", async interaction => {
         const panel = interaction.options.getChannel("canal_painel");
         const logs = interaction.options.getChannel("canal_logs");
         const role = interaction.options.getRole("cargo_suporte");
-        db.prepare(`INSERT INTO settings (guild_id,panel_channel_id,log_channel_id,support_role_id)
-          VALUES (?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET
-          panel_channel_id=excluded.panel_channel_id, log_channel_id=excluded.log_channel_id,
-          support_role_id=excluded.support_role_id`).run(guildId, panel.id, logs.id, role?.id || null);
+        data.settings[guildId] = {
+          ...(getSettings(guildId) || {}),
+          guild_id: guildId,
+          panel_channel_id: panel.id,
+          log_channel_id: logs.id,
+          support_role_id: role?.id || null,
+          panel_title: getSettings(guildId)?.panel_title || "Central de Atendimento",
+          panel_description: getSettings(guildId)?.panel_description || "Selecione uma categoria abaixo para abrir um atendimento.",
+          panel_button_label: getSettings(guildId)?.panel_button_label || "Abrir atendimento"
+        };
+        saveData();
         return interaction.reply({ content: `Configuração salva!\nPainel: ${panel}\nLogs: ${logs}\nSuporte: ${role || "Não definido"}`, ephemeral: true });
       }
 
@@ -165,43 +184,48 @@ client.on("interactionCreate", async interaction => {
         if (!isAdmin(interaction)) return interaction.reply({ content: "Apenas administradores podem editar.", ephemeral: true });
         const s = getSettings(guildId);
         if (!s) return interaction.reply({ content: "Use /ticket-configurar primeiro.", ephemeral: true });
-        db.prepare("UPDATE settings SET panel_title=?, panel_description=?, panel_button_label=? WHERE guild_id=?")
-          .run(interaction.options.getString("titulo"), interaction.options.getString("descricao"), interaction.options.getString("botao"), guildId);
+        data.settings[guildId] = {
+          ...s,
+          panel_title: interaction.options.getString("titulo"),
+          panel_description: interaction.options.getString("descricao"),
+          panel_button_label: interaction.options.getString("botao")
+        };
+        saveData();
         return interaction.reply({ content: "Texto do painel atualizado. Use /ticket-painel-enviar para publicar a versão atualizada.", ephemeral: true });
       }
 
       if (commandName === "ticket-categoria-adicionar") {
         if (!isAdmin(interaction)) return interaction.reply({ content: "Apenas administradores podem fazer isso.", ephemeral: true });
-        const count = db.prepare("SELECT COUNT(*) AS n FROM categories WHERE guild_id=?").get(guildId).n;
+        const count = getCategories(guildId).length;
         if (count >= 25) return interaction.reply({ content: "O Discord permite até 25 opções neste menu. Remova uma categoria antes de adicionar outra.", ephemeral: true });
         const name = interaction.options.getString("nome");
         const desc = interaction.options.getString("descricao");
         const emoji = interaction.options.getString("emoji") || "🎫";
-        const result = db.prepare("INSERT INTO categories (guild_id,name,description,emoji) VALUES (?,?,?,?)").run(guildId, name, desc, emoji);
-        return interaction.reply({ content: `Categoria **${name}** adicionada. ID: **${result.lastInsertRowid}**`, ephemeral: true });
+        const id = addCategory(guildId, name, desc, emoji);
+        return interaction.reply({ content: `Categoria **${name}** adicionada. ID: **${id}**`, ephemeral: true });
       }
 
       if (commandName === "ticket-categoria-editar") {
         if (!isAdmin(interaction)) return interaction.reply({ content: "Apenas administradores podem fazer isso.", ephemeral: true });
         const id = interaction.options.getInteger("id");
-        const old = db.prepare("SELECT * FROM categories WHERE id=? AND guild_id=?").get(id, guildId);
+        const old = getCategories(guildId).find(c => c.id === id);
         if (!old) return interaction.reply({ content: "Categoria não encontrada.", ephemeral: true });
         const name = interaction.options.getString("nome") ?? old.name;
         const desc = interaction.options.getString("descricao") ?? old.description;
         const emoji = interaction.options.getString("emoji") ?? old.emoji;
-        db.prepare("UPDATE categories SET name=?,description=?,emoji=? WHERE id=? AND guild_id=?").run(name, desc, emoji, id, guildId);
+        updateCategory(id, guildId, { name, description: desc, emoji });
         return interaction.reply({ content: `Categoria **${id}** atualizada.`, ephemeral: true });
       }
 
       if (commandName === "ticket-categoria-remover") {
         if (!isAdmin(interaction)) return interaction.reply({ content: "Apenas administradores podem fazer isso.", ephemeral: true });
         const id = interaction.options.getInteger("id");
-        const result = db.prepare("DELETE FROM categories WHERE id=? AND guild_id=?").run(id, guildId);
-        return interaction.reply({ content: result.changes ? `Categoria **${id}** removida.` : "Categoria não encontrada.", ephemeral: true });
+        const removed = removeCategory(id, guildId);
+        return interaction.reply({ content: removed ? `Categoria **${id}** removida.` : "Categoria não encontrada.", ephemeral: true });
       }
 
       if (commandName === "ticket-categorias") {
-        const cats = db.prepare("SELECT * FROM categories WHERE guild_id=? ORDER BY id").all(guildId);
+        const cats = getCategories(guildId);
         return interaction.reply({ content: cats.length ? cats.map(c => `**${c.id}** — ${c.emoji} ${c.name}: ${c.description}`).join("\n") : "Nenhuma categoria cadastrada.", ephemeral: true });
       }
 
@@ -211,7 +235,7 @@ client.on("interactionCreate", async interaction => {
         if (!s?.panel_channel_id) return interaction.reply({ content: "Configure primeiro com /ticket-configurar.", ephemeral: true });
         const channel = await interaction.guild.channels.fetch(s.panel_channel_id).catch(() => null);
         if (!channel) return interaction.reply({ content: "Não encontrei o canal do painel. Rode /ticket-configurar novamente.", ephemeral: true });
-        const cats = db.prepare("SELECT * FROM categories WHERE guild_id=? ORDER BY id").all(guildId);
+        const cats = getCategories(guildId);
         await channel.send(ticketPanel(s, cats));
         return interaction.reply({ content: `Painel enviado em ${channel}.`, ephemeral: true });
       }
@@ -266,10 +290,10 @@ client.on("interactionCreate", async interaction => {
     if (interaction.isStringSelectMenu() && interaction.customId === "ticket_category_select") {
       const s = getSettings(interaction.guildId);
       const categoryId = Number(interaction.values[0]);
-      const category = db.prepare("SELECT * FROM categories WHERE id=? AND guild_id=?").get(categoryId, interaction.guildId);
+      const category = getCategories(interaction.guildId).find(c => c.id === categoryId);
       if (!category) return interaction.reply({ content: "Essa categoria não está mais disponível. Peça para a equipe atualizar o painel.", ephemeral: true });
 
-      const existing = db.prepare("SELECT * FROM tickets WHERE guild_id=? AND owner_id=? AND closed=0").get(interaction.guildId, interaction.user.id);
+      const existing = data.tickets.find(t => t.guild_id === interaction.guildId && t.owner_id === interaction.user.id && !t.closed);
       if (existing) return interaction.reply({ content: `Você já possui um ticket aberto: <#${existing.channel_id}>`, ephemeral: true });
 
       await interaction.deferReply({ ephemeral: true });
@@ -286,8 +310,8 @@ client.on("interactionCreate", async interaction => {
         topic: `Ticket de ${interaction.user.tag} | categoria ${category.name} | dono ${interaction.user.id}`,
         permissionOverwrites: overwrites
       });
-      db.prepare("INSERT INTO tickets (channel_id,guild_id,owner_id,category_id) VALUES (?,?,?,?)")
-        .run(channel.id, interaction.guildId, interaction.user.id, category.id);
+      data.tickets.push({ channel_id: channel.id, guild_id: interaction.guildId, owner_id: interaction.user.id, category_id: category.id, claimed_by: null, closed: 0 });
+      saveData();
 
       const embed = new EmbedBuilder()
         .setColor(0x3498db)
@@ -302,13 +326,14 @@ client.on("interactionCreate", async interaction => {
     }
 
     if (interaction.isButton() && ["ticket_claim", "ticket_close", "ticket_reopen"].includes(interaction.customId)) {
-      const ticket = db.prepare("SELECT * FROM tickets WHERE channel_id=? AND guild_id=?").get(interaction.channelId, interaction.guildId);
+      const ticket = getTicket(interaction.channelId, interaction.guildId);
       if (!ticket) return interaction.reply({ content: "Este canal não está registrado como ticket.", ephemeral: true });
       const s = getSettings(interaction.guildId);
       const isSupport = isAdmin(interaction) || (s?.support_role_id && interaction.member.roles.cache.has(s.support_role_id));
       if (interaction.customId === "ticket_claim") {
         if (!isSupport) return interaction.reply({ content: "Somente a equipe de suporte pode assumir tickets.", ephemeral: true });
-        db.prepare("UPDATE tickets SET claimed_by=? WHERE channel_id=?").run(interaction.user.id, interaction.channelId);
+        ticket.claimed_by = interaction.user.id;
+        saveData();
         return interaction.reply({ content: `Ticket assumido por ${interaction.user}.` });
       }
 
@@ -343,7 +368,8 @@ client.on("interactionCreate", async interaction => {
         } else if (!logChannel) {
           await interaction.followUp({ content: "Aviso: canal de logs não configurado ou não encontrado; transcript não foi enviado.", ephemeral: true }).catch(() => {});
         }
-        db.prepare("UPDATE tickets SET closed=1 WHERE channel_id=?").run(interaction.channelId);
+        ticket.closed = 1;
+        saveData();
         await interaction.channel.permissionOverwrites.edit(ticket.owner_id, { SendMessages: false });
         const row = new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId("ticket_reopen").setLabel("Reabrir").setStyle(ButtonStyle.Success),
@@ -354,20 +380,22 @@ client.on("interactionCreate", async interaction => {
 
       if (interaction.customId === "ticket_reopen") {
         if (!isSupport) return interaction.reply({ content: "Somente a equipe pode reabrir o ticket.", ephemeral: true });
-        db.prepare("UPDATE tickets SET closed=0 WHERE channel_id=?").run(interaction.channelId);
+        ticket.closed = 0;
+        saveData();
         await interaction.channel.permissionOverwrites.edit(ticket.owner_id, { SendMessages: true, ViewChannel: true });
         return interaction.reply({ content: `Ticket reaberto por ${interaction.user}.` });
       }
     }
 
     if (interaction.isButton() && interaction.customId === "ticket_delete") {
-      const ticket = db.prepare("SELECT * FROM tickets WHERE channel_id=?").get(interaction.channelId);
+      const ticket = getTicket(interaction.channelId);
       const s = getSettings(interaction.guildId);
       const isSupport = isAdmin(interaction) || (s?.support_role_id && interaction.member.roles.cache.has(s.support_role_id));
       if (!ticket || !isSupport) return interaction.reply({ content: "Somente a equipe pode excluir este canal.", ephemeral: true });
       await interaction.reply({ content: "Canal será excluído em 5 segundos.", ephemeral: true });
       setTimeout(async () => {
-        db.prepare("DELETE FROM tickets WHERE channel_id=?").run(interaction.channelId);
+        data.tickets = data.tickets.filter(t => t.channel_id !== interaction.channelId);
+        saveData();
         await interaction.channel.delete("Ticket encerrado e removido").catch(console.error);
       }, 5000);
     }
