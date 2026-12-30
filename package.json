@@ -1,7 +1,7 @@
 {
   "name": "discord-ticket-embed-bot",
-  "version": "1.0.0",
-  "description": "Bot Discord com tickets, transcripts e criador de embeds com múltiplas imagens.",
+  "version": "1.1.0",
+  "description": "Bot Discord com tickets, transcripts e embeds com múltiplas imagens; armazenamento JSON sem módulos nativos.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -10,7 +10,6 @@
     "node": ">=18.18.0"
   },
   "dependencies": {
-    "better-sqlite3": "^11.7.0",
     "discord-html-transcripts": "^3.2.0",
     "discord.js": "^14.19.3",
     "dotenv": "^16.4.7"
